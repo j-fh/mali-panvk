@@ -38,6 +38,13 @@ MediaTek), and a tester's G615 phone.
 - Presentation through Android's gralloc and hardware buffers shared with other apps, including
   MediaTek's AFBC-compressed ones (see [Gralloc](#gralloc)).
 
+Placed memory maps (`VK_EXT_map_memory_placed`, which Switch recompilers such as Peanuts Native
+need): kbase refuses to map its memory at a chosen address, so when an application enables the
+extension its host-visible memory comes from the `system-uncached` dma-buf heap instead, imported
+into kbase, and mapped through the dma-buf, which may be placed anywhere. `PANVK_PLACED_HEAP=<heap>`
+picks another heap under `/dev/dma_heap/`, and `PANVK_PLACED_HEAP=none` turns it off. Applications
+that do not enable the extension are not affected.
+
 Not done yet: sparse resources (kbase cannot remap GPU pages, so Direct3D 12 stops at feature level
 11_1), and mesh shaders (no Bifrost or Valhall GPU has them in hardware).
 

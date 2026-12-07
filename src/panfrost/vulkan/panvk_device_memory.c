@@ -3,6 +3,27 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#if __has_include(<linux/dma-heap.h>)
+#include <linux/dma-heap.h>
+#else
+struct dma_heap_allocation_data {
+   __u64 len;
+   __u32 fd;
+   __u32 fd_flags;
+   __u64 heap_flags;
+};
+#define DMA_HEAP_IOC_MAGIC 'H'
+#define DMA_HEAP_IOCTL_ALLOC                                                                      \
+   _IOWR(DMA_HEAP_IOC_MAGIC, 0x0, struct dma_heap_allocation_data)
+#endif
+
 #include "genxml/decode.h"
 
 #include "vulkan/util/vk_util.h"
@@ -11,10 +32,17 @@
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
+#include "panvk_physical_device.h"
+
+#include "kmod/kbase_kmod.h"
 
 #include "pan_props.h"
 
+#include "util/log.h"
+#include "util/os_misc.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
+#include "util/u_math.h"
 #include "vk_debug_utils.h"
 #include "vk_log.h"
 
@@ -47,6 +75,108 @@ panvk_memory_emit_report(struct panvk_device *device,
       &device->vk, result, is_alloc, mem->vk.import_handle_type != 0,
       mem->bo->handle, mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
       (uintptr_t)(mem), heap_index);
+}
+
+/* ---- placed memory maps on kbase ----------------------------------------------------------
+ *
+ * VK_EXT_map_memory_placed needs vkMapMemory2 to put the mapping at an address the application
+ * chose, which is mmap(MAP_FIXED). kbase refuses MAP_FIXED and address hints on /dev/mali0 (its
+ * get_unmapped_area errs on both), so on kbase a placed map of an ordinary allocation fails, and
+ * an application that depends on it (Switch recompilers place guest memory this way) draws
+ * nothing.
+ *
+ * A dma-buf has no such restriction, and kbase already imports dma-bufs (that is how Android
+ * hardware buffers reach the GPU). So when the application enables the extension, host-visible
+ * memory is allocated from a dma-buf heap instead, imported into kbase for the GPU, and every
+ * host mapping maps the dma-buf itself, at the address asked for or anywhere.
+ *
+ * The heap has to be an UNCACHED one: memory types here are HOST_COHERENT, the GPU does not
+ * snoop CPU caches, and nothing flushes a persistent mapping. "system-uncached" is the Android
+ * common kernel's. PANVK_PLACED_HEAP names another one (a vendor heap, or "system" to try the
+ * cached heap knowing that CPU writes may reach the GPU late), and PANVK_PLACED_HEAP=none turns
+ * this off. When no heap opens, allocation falls back to kbase memory and placed maps fail as
+ * before. Applications that do not enable the extension are not affected at all.
+ */
+
+static int
+panvk_placed_heap_fd(void)
+{
+   static int heap_fd = -2;
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+
+   simple_mtx_lock(&lock);
+   if (heap_fd == -2) {
+      const char *env = getenv("PANVK_PLACED_HEAP");
+      const char *names[2] = {"system-uncached", NULL};
+      if (env && *env)
+         names[0] = env;
+
+      heap_fd = -1;
+      if (strcmp(names[0], "none") != 0) {
+         for (unsigned i = 0; i < ARRAY_SIZE(names) && names[i] && heap_fd < 0; i++) {
+            char path[128];
+            snprintf(path, sizeof(path), "/dev/dma_heap/%s", names[i]);
+            heap_fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (heap_fd < 0)
+               mesa_logw("panvk: placed memory maps: cannot open %s (err=%d)", path, errno);
+            else
+               mesa_logi("panvk: placed memory maps: host-visible memory comes from %s", path);
+         }
+      }
+   }
+   simple_mtx_unlock(&lock);
+
+   return heap_fd;
+}
+
+static bool
+panvk_memory_wants_placed_backing(const struct panvk_device *device,
+                                  const VkMemoryType *type)
+{
+   struct panvk_physical_device *pdev =
+      to_panvk_physical_device(device->vk.physical);
+
+   return device->vk.enabled_extensions.EXT_map_memory_placed &&
+          pan_kmod_dev_is_kbase(pdev->kmod.dev) &&
+          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+}
+
+/* Returns a dma-buf of at least size bytes, or -1. */
+static int
+panvk_placed_alloc_dmabuf(uint64_t size)
+{
+   int heap_fd = panvk_placed_heap_fd();
+   if (heap_fd < 0)
+      return -1;
+
+   uint64_t page_size = 4096;
+   os_get_page_size(&page_size);
+
+   struct dma_heap_allocation_data data = {
+      .len = align64(size, page_size),
+      .fd_flags = O_RDWR | O_CLOEXEC,
+   };
+   if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &data) < 0) {
+      mesa_loge("panvk: dma-heap allocation of %" PRIu64 " bytes failed (err=%d)",
+                (uint64_t)data.len, errno);
+      return -1;
+   }
+
+   return (int)data.fd;
+}
+
+static void *
+panvk_memory_host_map(struct panvk_device_memory *mem, int flags, void *host_addr)
+{
+   if (mem->placed_fd >= 0) {
+      void *addr = mmap(host_addr, pan_kmod_bo_size(mem->bo), PROT_READ | PROT_WRITE, flags,
+                        mem->placed_fd, 0);
+      if (addr == MAP_FAILED)
+         mesa_loge("panvk: mmap of the dma-buf at %p failed: %s", host_addr, strerror(errno));
+      return addr;
+   }
+
+   return pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, flags, host_addr);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -89,6 +219,8 @@ panvk_AllocateMemory(VkDevice _device,
    if (mem == NULL)
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   mem->placed_fd = -1;
+
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
 
@@ -103,6 +235,16 @@ panvk_AllocateMemory(VkDevice _device,
       mem->bo = pan_kmod_bo_import(device->kmod.dev, fd_info->fd);
       if (!mem->bo) {
          result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+         goto err_destroy_mem;
+      }
+   } else if (!can_be_exported && panvk_memory_wants_placed_backing(device, type) &&
+              (mem->placed_fd = panvk_placed_alloc_dmabuf(
+                  pAllocateInfo->allocationSize)) >= 0) {
+      mem->bo = pan_kmod_bo_import(device->kmod.dev, mem->placed_fd);
+      if (!mem->bo) {
+         close(mem->placed_fd);
+         mem->placed_fd = -1;
+         result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_destroy_mem;
       }
    } else {
@@ -229,6 +371,8 @@ err_return_va:
 
 err_put_bo:
    pan_kmod_bo_put(mem->bo);
+   if (mem->placed_fd >= 0)
+      close(mem->placed_fd);
 
 err_destroy_mem:
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
@@ -291,6 +435,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    panvk_memory_emit_report(device, mem, /* alloc_info */ NULL, VK_SUCCESS);
 
    pan_kmod_bo_put(mem->bo);
+   if (mem->placed_fd >= 0)
+      close(mem->placed_fd);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }
 
@@ -347,8 +493,7 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       map_flags |= MAP_FIXED;
    }
 
-   void *addr =
-      pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, map_flags, host_addr);
+   void *addr = panvk_memory_host_map(mem, map_flags, host_addr);
    if (addr == MAP_FAILED)
       return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                           "Memory object couldn't be mapped.");
